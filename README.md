@@ -132,6 +132,81 @@ Integer indexing (`lf[i] = x`, `del lf[i]`), `pop`, `remove`, and `clear` work n
 
 For the full derivation, complexity analysis, and other implementation details, see the [corresponding blog post](https://dannycahall.substack.com/p/square-root-decomposition-made-mutable).
 
+## Built-in monoids: `livefold.monoids`
+
+`sum`, `min`, `max`, `math.prod`, `all`, `any`, and `"".join` are already fold-shaped — pass them straight in. Everything else lives in `livefold.monoids`:
+
+```python
+from livefold import LiveFold
+from livefold.monoids import Mean, StdDev, MinMax, TopK, Histogram
+
+lf = LiveFold(
+    [12, 40, 7, 23, 91, 4, 56, 18, 33],
+    folds={
+        "mean": Mean(),
+        "stddev": StdDev(),
+        "extremes": MinMax(),
+        "top3": TopK(3),
+    },
+)
+
+lf.query(0, 8)
+# → {"mean": 31.55…, "stddev": 26.25…, "extremes": MinMaxResult(minimum=4, maximum=91), "top3": (91, 56, 40)}
+
+lf.append(77)
+lf.query(4, 9)["mean"]
+# → 46.5
+```
+
+| Monoid | Result | Notes |
+|---|---|---|
+| `Count()` | `int` | What `len` can't do — see the contract below |
+| `Mean()` | `float` | Also carries `.total` / `.count` |
+| `Variance(ddof=0)` | `float` | `ddof=1` for the sample variance |
+| `StdDev(ddof=0)` | `float` | Same state, square-rooted |
+| `MinMax()` | `.minimum`, `.maximum`, `.span` | One pass instead of two folds |
+| `TopK(k, key=None)` / `BottomK(k)` | `tuple`, best first | `O(k·√n)` memory |
+| `Distinct()` | `frozenset` | Exact, so unbounded in cardinality |
+| `Histogram()` | `Counter` | Frequency per label |
+| `First()` / `Last()` | element | Order-dependent |
+| `GCD()` / `LCM()` | `int` | |
+| `BitwiseAnd()` / `BitwiseOr()` / `BitwiseXor()` | `int` | |
+| `MaxSubarraySum()` | `.best` | Largest contiguous sum (Kadane) |
+| `MaxDrawdown()` | `.drawdown` | Largest peak-to-trough drop |
+| `BinaryOpMonoid(op, identity=...)` | element | Wrap any associative operator |
+
+These fold in Python rather than C, so they cost roughly 30× a builtin per element — a median range query at n = 10⁶ is ~460 µs for `Mean()` against ~6 µs for `sum`. The O(√n) scaling is unchanged; where a builtin covers the aggregate, prefer it.
+
+Results subclass the type of the answer wherever one exists, so `query` output reads naturally — `lf.query(0, 8)["mean"]` is a real `float` you can compare and do arithmetic with, which also happens to carry the running total and count needed for the next merge.
+
+### Aggregates that need more state than their answer
+
+Rule 3 of the contract below rules out a plain-callable mean: the running state is a `(total, count)` pair, not a number. `Monoid` splits a fold into an `empty` identity, a `lift` from element to accumulator, and an associative `combine` of two accumulators, then dispatches per item — so one call handles raw elements, stored accumulators, or the mix of both that `LiveFold` produces when topping up a partial block.
+
+```python
+from livefold.monoids import Monoid
+
+class SumOfSquaresResult(float):
+    __slots__ = ()
+
+class SumOfSquares(Monoid):
+    result_type = SumOfSquaresResult          # must not match a raw element
+
+    def empty(self):
+        return SumOfSquaresResult(0.0)
+
+    def lift(self, element):
+        return SumOfSquaresResult(float(element) ** 2)
+
+    def combine(self, left, right):
+        return SumOfSquaresResult(left + right)
+
+LiveFold([1, 2, 3, 4, 5, 6, 7, 8, 9], folds={"sq": SumOfSquares()}).query(0, 8)
+# → {"sq": 285.0}
+```
+
+The same three methods are all a mergeable sketch needs — t-digest, HyperLogLog, Count-Min — to become an O(√n) range query.
+
 ## Fold contract
 
 A fold is a single-argument callable `fn(items) -> result` that:
@@ -140,7 +215,9 @@ A fold is a single-argument callable `fn(items) -> result` that:
 2. Is **associative**: `fn([fn([a, b]), fn([c, d])]) == fn([a, b, c, d])`. This lets `query` combine precomputed block-level folds with the partial folds at each end.
 3. Returns a value of the same shape it accepts as elements — i.e., feeding the result back through `fn` together with other results must work. `len` is a common-but-broken choice: it returns an `int` regardless of input shape, so `len([len(block_a), len(block_b)])` gives `2`, not the total element count.
 
-Examples that satisfy the contract: `sum`, `max`, `min`, `math.prod`, `math.gcd` (via `functools.reduce`), bitwise `or`/`and`/`xor`, `"".join`, and any mergeable sketch (t-digest, HyperLogLog, Count-Min, Welford) wrapped in a fold-shaped callable. Commutativity is *not* required — string concatenation, matrix multiplication, and other ordered monoids work too.
+Examples that satisfy the contract: `sum`, `max`, `min`, `math.prod`, `all`, `any`, `"".join`, and any mergeable sketch (t-digest, HyperLogLog, Count-Min, Welford) wrapped in a fold-shaped callable. Commutativity is *not* required — string concatenation, matrix multiplication, and other ordered monoids work too.
+
+Aggregates whose running state is a different shape from their elements — mean, variance, top-k — can't be plain callables, but they are still perfectly good monoids. `Monoid` in [`livefold.monoids`](#built-in-monoids-livefoldmonoids) carries that extra state for you.
 
 ## Constraints
 
