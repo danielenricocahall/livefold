@@ -120,6 +120,8 @@ class LiveFold(list):
         block_size = self.block_size
         super().extend(__iterable)
         new_block_size = self.block_size
+        if not new_block_size:
+            return
         if new_block_size != block_size:
             self.blocks = self.compute_blocks()
             return
