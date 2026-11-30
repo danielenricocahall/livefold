@@ -1,3 +1,4 @@
+from livefold import monoids
 from livefold.livefold import (
     LiveFold,
     TimeIndexedLiveFold,
@@ -7,6 +8,7 @@ from livefold.livefold import (
 )
 
 __all__ = [
+    "monoids",
     "LiveFold",
     "TimeIndexedLiveFold",
     "InvalidRangeException",
