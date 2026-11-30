@@ -1,6 +1,7 @@
 import math
 import pickle
 import statistics
+from functools import reduce
 
 import pytest
 
@@ -359,6 +360,59 @@ def test_combine_is_associative(name, fold, data):
     right_first = fold([fold(left), fold([fold(middle), fold(right)])])
     assert _equivalent(left_first, right_first)
     assert _equivalent(left_first, fold(data))
+
+
+@pytest.mark.parametrize(
+    "name,fold,data", RANGE_CASES, ids=[case[0] for case in RANGE_CASES]
+)
+def test_bulk_fold_matches_pairwise_lift_and_combine(name, fold, data):
+    pairwise = reduce(fold.combine, map(fold.lift, data))
+    assert _equivalent(fold(data), pairwise)
+    assert _equivalent(fold(iter(data)), pairwise)
+
+
+@pytest.mark.parametrize(
+    "name,fold,data", RANGE_CASES, ids=[case[0] for case in RANGE_CASES]
+)
+def test_fold_handles_interleaved_elements_and_accumulators(name, fold, data):
+    interleaved = [
+        data[0],
+        fold(data[1:4]),
+        *data[4:7],
+        fold(data[7:9]),
+        fold(data[9:]),
+    ]
+    assert _equivalent(fold(interleaved), fold(data))
+
+
+def test_monoid_subclass_can_override_the_bulk_hooks():
+    class TotalResult(int):
+        __slots__ = ()
+
+    class Total(Monoid):
+        result_type = TotalResult
+
+        def empty(self):
+            return TotalResult(0)
+
+        def lift(self, element):
+            return TotalResult(element)
+
+        def combine(self, left, right):
+            return TotalResult(int(left) + int(right))
+
+        def lift_many(self, elements):
+            return TotalResult(sum(elements))
+
+        def combine_many(self, accumulators):
+            return TotalResult(sum(accumulators))
+
+    data = list(range(1, 50))
+    lf = LiveFold(data, folds={"total": Total()})
+    lf.append(50)
+    assert lf.query(0, 49) == {"total": 1275}
+    assert lf.query(3, 40) == {"total": sum(range(4, 42))}
+    assert type(lf.query(3, 40)["total"]) is TotalResult
 
 
 def test_monoid_subclass_plugs_into_livefold():

@@ -175,7 +175,7 @@ lf.query(4, 9)["mean"]
 | `MaxDrawdown()` | `.drawdown` | Largest peak-to-trough drop |
 | `BinaryOpMonoid(op, identity=...)` | element | Wrap any associative operator |
 
-These fold in Python rather than C, so they cost roughly 30× a builtin per element — a median range query at n = 10⁶ is ~460 µs for `Mean()` against ~6 µs for `sum`. The O(√n) scaling is unchanged; where a builtin covers the aggregate, prefer it.
+Each monoid folds a run of elements or accumulators in bulk with C-level builtins where it can, but still pays for telling the two apart and for building its richer state — a median range query at n = 10⁶ is ~30 µs for `Mean()` and ~100 µs for `StdDev()` against ~7 µs for `sum`. `Histogram()` is the outlier at ~500 µs, since it merges a `Counter` per block. The O(√n) scaling is unchanged; where a builtin covers the aggregate, prefer it.
 
 Results subclass the type of the answer wherever one exists, so `query` output reads naturally — `lf.query(0, 8)["mean"]` is a real `float` you can compare and do arithmetic with, which also happens to carry the running total and count needed for the next merge.
 
@@ -206,6 +206,18 @@ LiveFold([1, 2, 3, 4, 5, 6, 7, 8, 9], folds={"sq": SumOfSquares()}).query(0, 8)
 ```
 
 The same three methods are all a mergeable sketch needs — t-digest, HyperLogLog, Count-Min — to become an O(√n) range query.
+
+`lift` and `combine` run once per item in Python. When that matters, optionally override `lift_many(elements)` and `combine_many(accumulators)` — each receives a non-empty run and returns one accumulator — to fold in bulk:
+
+```python
+class SumOfSquares(Monoid):
+    ...
+    def lift_many(self, elements):
+        return SumOfSquaresResult(math.sumprod(elements, elements))
+
+    def combine_many(self, accumulators):
+        return SumOfSquaresResult(math.fsum(accumulators))
+```
 
 ## Fold contract
 

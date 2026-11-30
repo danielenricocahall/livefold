@@ -37,9 +37,9 @@ import math
 from abc import ABC, abstractmethod
 from collections import Counter
 from functools import reduce
-from itertools import chain
-from operator import and_, or_, xor
-from typing import Any, Callable, Generic, Iterable, NamedTuple, TypeVar
+from itertools import accumulate, chain
+from operator import and_, attrgetter, itemgetter, or_, sub, xor
+from typing import Any, Callable, Generic, Iterable, NamedTuple, Sequence, TypeVar
 
 __all__ = [
     "Monoid",
@@ -68,6 +68,10 @@ E = TypeVar("E")
 A = TypeVar("A")
 
 _MISSING = object()
+_sumprod = getattr(math, "sumprod", None)  # Python 3.12+
+
+# Below this many items the bookkeeping of a bulk fold costs more than it saves.
+_PAIRWISE_LIMIT = 2
 
 
 class Monoid(ABC, Generic[E, A]):
@@ -93,6 +97,14 @@ class Monoid(ABC, Generic[E, A]):
     (``MinMax`` over arbitrary orderable values, for instance). ``__call__``
     then adopts the first lifted item instead of combining into it, and returns
     ``None`` for an empty iterable.
+
+    Two optional hooks let a subclass fold in bulk rather than pairwise.
+    ``__call__`` splits its input into runs of raw elements and runs of
+    accumulators, and hands each run to :meth:`lift_many` or
+    :meth:`combine_many`. Both default to a ``lift``/``combine`` loop;
+    overriding them with builtins that iterate in C (``sum``, ``min``,
+    ``Counter`` ...) removes the per-element Python overhead. Each receives a
+    non-empty sequence.
     """
 
     result_type: type
@@ -109,7 +121,20 @@ class Monoid(ABC, Generic[E, A]):
     def combine(self, left: A, right: A) -> A:
         """Merge two accumulators, ``left`` preceding ``right``."""
 
-    def __call__(self, items: Iterable[E | A]) -> A | None:
+    def lift_many(self, elements: Sequence[E]) -> A:
+        """Fold a non-empty run of raw elements into one accumulator."""
+        lift, combine = self.lift, self.combine
+        iterator = iter(elements)
+        accumulator = lift(next(iterator))
+        for element in iterator:
+            accumulator = combine(accumulator, lift(element))
+        return accumulator
+
+    def combine_many(self, accumulators: Sequence[A]) -> A:
+        """Merge a non-empty run of accumulators, in order."""
+        return reduce(self.combine, accumulators)
+
+    def _fold_pairwise(self, items: Sequence[E | A]) -> A | None:
         result_type = self.result_type
         accumulator = self.empty()
         for item in items:
@@ -118,6 +143,34 @@ class Monoid(ABC, Generic[E, A]):
                 lifted if accumulator is None else self.combine(accumulator, lifted)
             )
         return accumulator
+
+    def __call__(self, items: Iterable[E | A]) -> A | None:
+        if not isinstance(items, (list, tuple)):
+            items = list(items)
+        if len(items) <= _PAIRWISE_LIMIT:
+            return self._fold_pairwise(items)
+        result_type = self.result_type
+        item_types = set(map(type, items))
+        accumulator_types = {t for t in item_types if issubclass(t, result_type)}
+        if not accumulator_types:
+            return self.lift_many(items)
+        if len(accumulator_types) == len(item_types):
+            return self.combine_many(items)
+        is_accumulator = list(map(accumulator_types.__contains__, map(type, items)))
+        parts = []
+        start, end = 0, len(items)
+        while start < end:
+            flag = is_accumulator[start]
+            try:
+                stop = is_accumulator.index(not flag, start)
+            except ValueError:
+                stop = end
+            if flag:
+                parts.extend(items[start:stop])
+            else:
+                parts.append(self.lift_many(items[start:stop]))
+            start = stop
+        return self.combine_many(parts)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
@@ -279,6 +332,25 @@ class Count(Monoid[Any, CountResult]):
     def combine(self, left, right):
         return CountResult(int(left) + int(right))
 
+    def lift_many(self, elements):
+        return CountResult(len(elements))
+
+    def combine_many(self, accumulators):
+        return CountResult(sum(accumulators))
+
+
+_TOTAL = attrgetter("total")
+_COUNT = attrgetter("count")
+_MEAN = attrgetter("mean")
+_M2 = attrgetter("m2")
+
+
+def _weighted_square_sum(weights, deviations):
+    """``sum(w * d * d)`` with the multiplications kept out of a Python loop."""
+    if _sumprod is not None:
+        return _sumprod(weights, [d * d for d in deviations])
+    return math.fsum(w * d * d for w, d in zip(weights, deviations))
+
 
 class MeanResult(float):
     """Arithmetic mean, carrying the ``total`` and ``count`` that produced it.
@@ -313,6 +385,14 @@ class Mean(Monoid[Any, MeanResult]):
 
     def combine(self, left, right):
         return MeanResult(left.total + right.total, left.count + right.count)
+
+    def lift_many(self, elements):
+        return MeanResult(sum(elements), len(elements))
+
+    def combine_many(self, accumulators):
+        return MeanResult(
+            sum(map(_TOTAL, accumulators)), sum(map(_COUNT, accumulators))
+        )
 
 
 class _MomentsResult(float):
@@ -380,6 +460,32 @@ class _Moments(Monoid[Any, _MomentsResult]):
         m2 = left.m2 + right.m2 + delta * delta * left.count * right.count / count
         return self.result_type(count, mean, m2, self.ddof)
 
+    def lift_many(self, elements):
+        values = list(map(float, elements))
+        count = len(values)
+        mean = math.fsum(values) / count
+        deviations = [value - mean for value in values]
+        if _sumprod is not None:
+            m2 = _sumprod(deviations, deviations)
+        else:
+            m2 = math.fsum(d * d for d in deviations)
+        return self.result_type(count, mean, m2, self.ddof)
+
+    def combine_many(self, accumulators):
+        counts = list(map(_COUNT, accumulators))
+        count = sum(counts)
+        if not count:
+            return self.empty()
+        means = list(map(_MEAN, accumulators))
+        if _sumprod is not None:
+            mean = _sumprod(counts, means) / count
+        else:
+            mean = math.fsum(c * m for c, m in zip(counts, means)) / count
+        m2 = math.fsum(map(_M2, accumulators)) + _weighted_square_sum(
+            counts, [m - mean for m in means]
+        )
+        return self.result_type(count, mean, m2, self.ddof)
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}(ddof={self.ddof})"
 
@@ -394,6 +500,11 @@ class StdDev(_Moments):
     """Standard deviation of the range. ``ddof=1`` gives the sample stddev."""
 
     result_type = StdDevResult
+
+
+_FIRST = itemgetter(0)
+_SECOND = itemgetter(1)
+_THIRD = itemgetter(2)
 
 
 class MinMaxResult(NamedTuple):
@@ -428,6 +539,14 @@ class MinMax(Monoid[Any, MinMaxResult]):
             min(left.minimum, right.minimum), max(left.maximum, right.maximum)
         )
 
+    def lift_many(self, elements):
+        return MinMaxResult(min(elements), max(elements))
+
+    def combine_many(self, accumulators):
+        return MinMaxResult(
+            min(map(_FIRST, accumulators)), max(map(_SECOND, accumulators))
+        )
+
 
 class TopKResult(tuple):
     """The selected elements, ordered best first. Shared by ``TopK``/``BottomK``."""
@@ -460,7 +579,7 @@ class TopK(Monoid[Any, TopKResult]):
     def combine(self, left, right):
         return TopKResult(self._select(self.k, chain(left, right), key=self.key))
 
-    def __call__(self, items):
+    def _fold_pairwise(self, items):
         candidates = []
         for item in items:
             if isinstance(item, TopKResult):
@@ -468,6 +587,14 @@ class TopK(Monoid[Any, TopKResult]):
             else:
                 candidates.append(item)
         return TopKResult(self._select(self.k, candidates, key=self.key))
+
+    def lift_many(self, elements):
+        return TopKResult(self._select(self.k, elements, key=self.key))
+
+    def combine_many(self, accumulators):
+        return TopKResult(
+            self._select(self.k, chain.from_iterable(accumulators), key=self.key)
+        )
 
     def __repr__(self) -> str:
         key = "" if self.key is None else f", key={self.key!r}"
@@ -505,7 +632,7 @@ class Distinct(Monoid[Any, DistinctResult]):
     def combine(self, left, right):
         return DistinctResult(left | right)
 
-    def __call__(self, items):
+    def _fold_pairwise(self, items):
         seen = set()
         for item in items:
             if isinstance(item, DistinctResult):
@@ -513,6 +640,12 @@ class Distinct(Monoid[Any, DistinctResult]):
             else:
                 seen.add(item)
         return DistinctResult(seen)
+
+    def lift_many(self, elements):
+        return DistinctResult(elements)
+
+    def combine_many(self, accumulators):
+        return DistinctResult(frozenset().union(*accumulators))
 
 
 class HistogramResult(Counter):
@@ -541,13 +674,22 @@ class Histogram(Monoid[Any, HistogramResult]):
         merged.update(right)
         return merged
 
-    def __call__(self, items):
+    def _fold_pairwise(self, items):
         counts = HistogramResult()
         for item in items:
             if isinstance(item, HistogramResult):
                 counts.update(item)
             else:
                 counts[item] += 1
+        return counts
+
+    def lift_many(self, elements):
+        return HistogramResult(elements)
+
+    def combine_many(self, accumulators):
+        counts = HistogramResult()
+        for accumulator in accumulators:
+            counts.update(accumulator)
         return counts
 
 
@@ -585,6 +727,36 @@ class MaxSubarraySum(Monoid[Any, MaxSubarraySumResult]):
             best=max(left.best, right.best, left.suffix + right.prefix),
         )
 
+    def combine_many(self, accumulators):
+        iterator = iter(accumulators)
+        total, prefix, suffix, best = next(iterator)
+        for right_total, right_prefix, right_suffix, right_best in iterator:
+            if right_best > best:
+                best = right_best
+            seam = suffix + right_prefix
+            if seam > best:
+                best = seam
+            extended = total + right_prefix
+            if extended > prefix:
+                prefix = extended
+            extended = right_total + suffix
+            suffix = extended if extended > right_suffix else right_suffix
+            total = total + right_total
+        return MaxSubarraySumResult(total, prefix, suffix, best)
+
+    def lift_many(self, elements):
+        iterator = iter(elements)
+        total = prefix = suffix = best = next(iterator)
+        for element in iterator:
+            total = total + element
+            if total > prefix:
+                prefix = total
+            extended = suffix + element
+            suffix = extended if extended > element else element
+            if suffix > best:
+                best = suffix
+        return MaxSubarraySumResult(total, prefix, suffix, best)
+
 
 class MaxDrawdownResult(NamedTuple):
     """Running extremes plus the largest peak-to-trough drop, ``drawdown``."""
@@ -614,4 +786,21 @@ class MaxDrawdown(Monoid[Any, MaxDrawdownResult]):
             maximum=max(left.maximum, right.maximum),
             minimum=min(left.minimum, right.minimum),
             drawdown=max(left.drawdown, right.drawdown, left.maximum - right.minimum),
+        )
+
+    def combine_many(self, accumulators):
+        maxima = list(map(_FIRST, accumulators))
+        minima = list(map(_SECOND, accumulators))
+        peaks = list(accumulate(maxima, max))
+        drawdown = max(map(_THIRD, accumulators))
+        if len(peaks) > 1:
+            drawdown = max(drawdown, max(map(sub, peaks, minima[1:])))
+        return MaxDrawdownResult(peaks[-1], min(minima), drawdown)
+
+    def lift_many(self, elements):
+        peaks = list(accumulate(elements, max))
+        return MaxDrawdownResult(
+            maximum=peaks[-1],
+            minimum=min(elements),
+            drawdown=max(map(sub, peaks, elements)),
         )
